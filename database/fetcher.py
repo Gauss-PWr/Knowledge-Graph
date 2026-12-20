@@ -5,17 +5,20 @@ from database.connection import SessionLocal
 from database.models import Books
 
 
-def fetch_pdf():
+"""
+wczytywanie plikow w formacie .md z tabeli books
+"""
+
+def fetch():
     """Yields (title, pdf_bytes) for every book in the 'books' table."""
+
     with SessionLocal() as session:
         print("Started downloading...")
         for book in session.query(Books):
-            yield book.title, book.pdf
+            yield book.book_id, book.title, book.md
         print(f'Downloaded {book.title}')
 
 
-if __name__ == "__main__":
-    for title, pdf in fetch_pdf():
-        print(title, len(pdf))
+
 
 

@@ -1,6 +1,5 @@
 from sqlalchemy.orm import declarative_base, deferred
-from sqlalchemy import String, Integer, Column, LargeBinary, ARRAY, ForeignKey, Text, UniqueConstraint
-
+from sqlalchemy import String, Integer, Column, LargeBinary, ARRAY, ForeignKey, Text, UniqueConstraint, Boolean
 """Jednorazowe tworzenie tabel"""
 Base = declarative_base()
 
@@ -17,6 +16,11 @@ class Chunks(Base):
     text = Column(Text, nullable = False)
     embed_text = Column(Text)
     refs = Column(ARRAY(Integer))
+    unit_id = Column(Integer, nullable=False)
+    part = Column(Integer, nullable=False)
+    parts = Column(Integer, nullable=False)
+    has_proof = Column(Boolean, default=False)
+    proves = Column(String)
 
     __table_args__ = (UniqueConstraint('book_id', 'chunk_index'),)
 
@@ -25,4 +29,4 @@ class Books(Base):
     book_id = Column(Integer, primary_key = True)
     title = Column(String, unique = True, nullable = False)
     pdf = deferred(Column(LargeBinary))
-    md = deferred(Column(LargeBinary))
+    md = deferred(Column(Text))
