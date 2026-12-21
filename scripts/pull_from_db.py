@@ -3,7 +3,7 @@ from pathlib import Path
 import argparse
 import sys
 import os
-sys.path.append(os.path.dirname(os.path.abspath(__file__)))
+sys.path.append(str(Path(__file__).resolve().parent.parent))
 from database.pdf_fetcher import PdfFetcher
 
 def main():

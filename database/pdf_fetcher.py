@@ -10,7 +10,7 @@ from database.models import Books
 engine = get_db_connection()
 
 class PdfFetcher:
-    def __int__(self, path:Path, get_mds=True):
+    def __init__(self, path:Path, get_mds=True):
         self.path = Path(path)
         self.get_mds = get_mds
 
