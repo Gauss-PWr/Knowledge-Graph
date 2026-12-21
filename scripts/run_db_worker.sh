@@ -39,14 +39,19 @@ VLLM_ENV_DIR="${VLLM_ENV_DIR:-$HOME/envs/vllm}"
 SURYA_MODEL="${SURYA_MODEL:-datalab-to/surya-ocr-2.5}"
 VLLM_PORT="${VLLM_PORT:-8765}"
 VLLM_GPUS="${VLLM_GPUS:-0}"
+export CUDA_DEVICE_ORDER=PCI_BUS_ID           # same GPU numbers in CUDA as in nvidia-smi
 VLLM_GPU_TYPE="${VLLM_GPU_TYPE:-4090}"        # 4090=24GB, a100=40GB, h100=80GB, l40s, t4 ...
 VLLM_DTYPE="${VLLM_DTYPE:-bfloat16}"          # float16 on T4 / V100
 VLLM_GPU_MEM="${VLLM_GPU_MEM:-0.85}"          # fraction of the whole GPU; ignored when VLLM_GPU_GB is set
-VLLM_GPU_GB="${VLLM_GPU_GB:-5}"               # GB for vLLM (model 1.3 GB + cache); empty = use VLLM_GPU_MEM
-MARKER_GPU_GB="${MARKER_GPU_GB:-4}"           # GB Marker's own models need next to vLLM
+VLLM_GPU_GB="${VLLM_GPU_GB-auto}"             # auto = all free memory minus the two reserves below; number = fixed GB; empty = use VLLM_GPU_MEM
+VLLM_MIN_GB="${VLLM_MIN_GB:-5}"               # auto: do not start with less than this
+MARKER_GPU_GB="${MARKER_GPU_GB:-6}"           # GB kept free for Marker's own models
+GPU_RESERVE_GB="${GPU_RESERVE_GB:-}"          # GB never used (memory spikes); empty = 5% of the GPU, at least 2
+export DETECTOR_BATCH_SIZE="${DETECTOR_BATCH_SIZE:-8}"   # keeps Marker inside MARKER_GPU_GB
 MARKER_GPUS="${MARKER_GPUS:-${VLLM_GPUS%%,*}}" # GPU for Marker's models; default = vLLM's, which the memory check counts
-VLLM_MAX_NUM_SEQS="${VLLM_MAX_NUM_SEQS:-32}"
-VLLM_MAX_BATCHED_TOKENS="${VLLM_MAX_BATCHED_TOKENS:-8192}"
+VLLM_MAX_NUM_SEQS="${VLLM_MAX_NUM_SEQS:-auto}"               # auto = 32-96, grows with vLLM's memory
+VLLM_MAX_BATCHED_TOKENS="${VLLM_MAX_BATCHED_TOKENS:-auto}"   # auto = 8192, or 16384 on big GPUs
+VLLM_START_TRIES="${VLLM_START_TRIES:-3}"     # out of memory at startup: retry with 20% less each time
 VLLM_MAX_MODEL_LEN="${VLLM_MAX_MODEL_LEN:-24576}"
 VLLM_MTP="${VLLM_MTP:-0}"                        # set 0 if vLLM refuses to start
 VLLM_EXTRA_ARGS="${VLLM_EXTRA_ARGS:---enforce-eager}"
@@ -138,6 +143,42 @@ EOF
     [ "$todo" -gt 0 ] || { info "Nothing to convert - not starting vLLM"; exit 0; }
 }
 
+# Sets GPU_MEM (fraction of the GPU for vLLM), SEQS and TOKENS from the memory free right now.
+# $1 = percent of the automatic size to use (lowered on retries).
+plan_gpu() {
+    local scale="$1" gpu="${VLLM_GPUS%%,*}" total="" free="" marker=0 reserve vllm
+    GPU_MEM="$VLLM_GPU_MEM"; SEQS=32; TOKENS=8192
+    read -r total free < <(nvidia-smi --id="$gpu" --query-gpu=memory.total,memory.free \
+                           --format=csv,noheader,nounits 2>/dev/null | tr -d ',') || true
+    if [[ "$total" =~ ^[0-9]+$ && "$free" =~ ^[0-9]+$ ]]; then
+        case ",$MARKER_GPUS," in *",$gpu,"*) marker=$(awk -v g="$MARKER_GPU_GB" 'BEGIN{printf "%d", g*1024}') ;; esac
+        reserve=$(awk -v g="$GPU_RESERVE_GB" -v t="$total" \
+            'BEGIN{r = (g != "") ? g*1024 : t*0.05; if (g == "" && r < 2048) r = 2048; printf "%d", r}')
+        if [ "$VLLM_GPU_GB" = auto ]; then
+            vllm=$(( (free - marker - reserve) * scale / 100 ))
+            [ "$vllm" -le $((total * 92 / 100)) ] || vllm=$((total * 92 / 100))
+            awk -v v="$vllm" -v m="$VLLM_MIN_GB" 'BEGIN{exit !(v >= m*1024)}' \
+                || die "Not enough free GPU memory: $((free/1024)) of $((total/1024)) GB free, vLLM needs $VLLM_MIN_GB GB + $((marker/1024)) GB for Marker + $((reserve/1024)) GB reserve - someone else is using the GPU. Try later"
+        else
+            vllm=$(awk -v g="$VLLM_GPU_GB" -v u="$VLLM_GPU_MEM" -v t="$total" 'BEGIN{printf "%d", (g != "") ? g*1024 : u*t}')
+            [ "$free" -ge $((vllm + marker)) ] \
+                || die "Not enough free GPU memory: $((free/1024)) GB free, ~$(((vllm + marker)/1024)) GB needed. Try later or lower VLLM_GPU_GB / MARKER_GPU_GB"
+        fi
+        # rounded down, so vLLM never asks for more than planned
+        GPU_MEM=$(awk -v v="$vllm" -v t="$total" 'BEGIN{printf "%.3f", int(v*1000/t)/1000}')
+        # Surya's own scaling: 32 requests / 8192 tokens on a 24 GB card (~20 GB for vLLM); no gain above 96
+        SEQS=$(( vllm * 32 / 20890 / 8 * 8 ))
+        [ "$SEQS" -ge 32 ] || SEQS=32
+        [ "$SEQS" -le 96 ] || SEQS=96
+        [ "$vllm" -lt 41780 ] || TOKENS=16384
+        info "GPU $gpu: $((free/1024)) of $((total/1024)) GB free -> vLLM $((vllm/1024)) GB ($GPU_MEM), Marker $((marker/1024)) GB, reserve $((reserve/1024)) GB"
+    elif [ "$VLLM_GPU_GB" = auto ]; then
+        die "nvidia-smi did not report memory of GPU $gpu - set VLLM_GPU_GB (GB) or VLLM_GPU_GB= with VLLM_GPU_MEM"
+    fi
+    [ "$VLLM_MAX_NUM_SEQS" = auto ] || SEQS="$VLLM_MAX_NUM_SEQS"
+    [ "$VLLM_MAX_BATCHED_TOKENS" = auto ] || TOKENS="$VLLM_MAX_BATCHED_TOKENS"
+}
+
 start_vllm() {
     # Tell Surya to use our vLLM instead of starting its own (Docker) one.
     # Surya refuses a server whose model name differs from SURYA_MODEL_CHECKPOINT.
@@ -145,31 +186,39 @@ start_vllm() {
     export SURYA_INFERENCE_URL="http://127.0.0.1:$VLLM_PORT/v1"
     export SURYA_MODEL_CHECKPOINT="$SURYA_MODEL"
     if vllm_healthy; then
-        info "vLLM already running on port $VLLM_PORT - reusing it"
+        info "vLLM already running on port $VLLM_PORT - reusing it (with the memory it was started with)"
         return
     fi
     [ -x "$VLLM_ENV_DIR/bin/vllm" ] || die "vLLM not found in $VLLM_ENV_DIR - do the one-time setup first"
 
-    # Shared GPU: size vLLM in GB and check that vLLM + Marker fit into what is free right now
-    local total free need
-    read -r total free < <(nvidia-smi --id="${VLLM_GPUS%%,*}" --query-gpu=memory.total,memory.free \
-                           --format=csv,noheader,nounits 2>/dev/null | tr -d ',') || true
-    if [ -n "${total:-}" ]; then
-        [ -n "$VLLM_GPU_GB" ] && VLLM_GPU_MEM=$(awk -v g="$VLLM_GPU_GB" -v t="$total" 'BEGIN{printf "%.3f", g*1024/t}')
-        need=$(awk -v u="$VLLM_GPU_MEM" -v t="$total" -v m="$MARKER_GPU_GB" 'BEGIN{printf "%d", u*t + m*1024}')
-        info "GPU $VLLM_GPUS: $((free/1024)) of $((total/1024)) GB free; vLLM gets $VLLM_GPU_MEM of it, run needs ~$((need/1024)) GB"
-        [ "$free" -ge "$need" ] || die "Not enough free GPU memory ($((free/1024)) GB free, ~$((need/1024)) GB needed) - someone else is using the GPU. Try later or lower VLLM_GPU_GB / MARKER_GPU_GB"
-    fi
+    local try scale=100
+    for ((try = 1; ; try++)); do
+        plan_gpu "$scale"
+        launch_vllm && break
+        # Retry only when it was about memory and the size is ours to change
+        if [ "$VLLM_GPU_GB" != auto ] || [ "$try" -ge "$VLLM_START_TRIES" ] \
+           || ! grep -qiE "out of memory|OutOfMemory|free memory|gpu.memory.utilization|cache blocks" <(tail -n 200 "$VLLM_LOG"); then
+            die "vLLM exited during startup (log: $VLLM_LOG)"
+        fi
+        scale=$((scale * 80 / 100))
+        info "vLLM ran out of GPU memory at startup - retrying with $scale% of the free memory"
+        sleep 10      # let the driver release the memory
+    done
+    # Surya sends 32 requests at a time unless told otherwise - match the server
+    export SURYA_INFERENCE_PARALLEL="${SURYA_INFERENCE_PARALLEL:-$SEQS}"
+}
 
+# Starts vLLM with the current plan and waits until it is ready; 1 = it exited during startup.
+launch_vllm() {
     local args=(
         serve "$SURYA_MODEL"
         --host 127.0.0.1 --port "$VLLM_PORT"
         --served-model-name "$SURYA_MODEL"       # Surya checks this name
         --dtype "$VLLM_DTYPE"
         --max-model-len "$VLLM_MAX_MODEL_LEN"
-        --max-num-seqs "$VLLM_MAX_NUM_SEQS"
-        --max-num-batched-tokens "$VLLM_MAX_BATCHED_TOKENS"
-        --gpu-memory-utilization "$VLLM_GPU_MEM"
+        --max-num-seqs "$SEQS"
+        --max-num-batched-tokens "$TOKENS"
+        --gpu-memory-utilization "$GPU_MEM"
         --enable-prefix-caching
         --mm-processor-kwargs '{"min_pixels": 3136, "max_pixels": 6291456}'
     )
@@ -177,16 +226,16 @@ start_vllm() {
     # shellcheck disable=SC2206  # split on purpose: "--a --b x" -> separate flags
     [ -n "$VLLM_EXTRA_ARGS" ] && args+=($VLLM_EXTRA_ARGS)
 
-    local vlog pid waited=0
-    vlog="$LOG_DIR/vllm_$(date +%F_%H%M).log"
-    info "Starting vLLM on GPU $VLLM_GPUS, port $VLLM_PORT (log: $vlog)"
-    CUDA_VISIBLE_DEVICES="$VLLM_GPUS" nohup "$VLLM_ENV_DIR/bin/vllm" "${args[@]}" > "$vlog" 2>&1 &
+    local pid waited=0
+    VLLM_LOG="$LOG_DIR/vllm_$(date +%F_%H%M%S).log"
+    info "Starting vLLM on GPU $VLLM_GPUS, port $VLLM_PORT, $SEQS parallel requests (log: $VLLM_LOG)"
+    CUDA_VISIBLE_DEVICES="$VLLM_GPUS" nohup "$VLLM_ENV_DIR/bin/vllm" "${args[@]}" > "$VLLM_LOG" 2>&1 &
     pid=$!
     [ "$KEEP_VLLM" = 1 ] || VLLM_PID=$pid      # cleanup() stops it at the end
 
     until vllm_healthy; do
-        kill -0 "$pid" 2>/dev/null || { tail -n 30 "$vlog"; die "vLLM exited during startup (log: $vlog)"; }
-        [ "$waited" -ge "$VLLM_STARTUP_TIMEOUT" ] && die "vLLM not ready after ${VLLM_STARTUP_TIMEOUT}s (log: $vlog)"
+        kill -0 "$pid" 2>/dev/null || { VLLM_PID=""; tail -n 30 "$VLLM_LOG"; return 1; }
+        [ "$waited" -ge "$VLLM_STARTUP_TIMEOUT" ] && die "vLLM not ready after ${VLLM_STARTUP_TIMEOUT}s (log: $VLLM_LOG)"
         sleep 10; waited=$((waited + 10))
         [ $((waited % 60)) -eq 0 ] && info "  still loading model... ${waited}s"
     done
